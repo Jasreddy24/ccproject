@@ -1,0 +1,78 @@
+stages:
+  - build
+  - deploy
+
+variables:
+  DOCKER_IMAGE_NAME: "jashwanthreddy24/ecommerce-app"
+  DOCKER_IMAGE_TAG: "$CI_COMMIT_SHORT_SHA"
+
+# Cache node_modules for faster builds
+cache:
+  key: ${CI_COMMIT_REF_SLUG}
+  paths:
+    - node_modules/
+
+# 1. INSTALL & BUILD REACT APP
+build_app:
+  stage: build
+  image: node:18-alpine
+  script:
+    # write env file BEFORE build
+    - echo "VITE_FIREBASE_API_KEY=$VITE_FIREBASE_API_KEY" >> .env
+    - echo "VITE_FIREBASE_AUTH_DOMAIN=$VITE_FIREBASE_AUTH_DOMAIN" >> .env
+    - echo "VITE_FIREBASE_DB_URL=$VITE_FIREBASE_DB_URL" >> .env
+    - echo "VITE_FIREBASE_PROJECT_ID=$VITE_FIREBASE_PROJECT_ID" >> .env
+    - echo "VITE_FIREBASE_STORAGE_BUCKET=$VITE_FIREBASE_STORAGE_BUCKET" >> .env
+    - echo "VITE_FIREBASE_MSG_SENDER_ID=$VITE_FIREBASE_MSG_SENDER_ID" >> .env
+    - echo "VITE_FIREBASE_APP_ID=$VITE_FIREBASE_APP_ID" >> .env
+
+    - npm install --legacy-peer-deps
+    - npm run build
+
+  artifacts:
+    paths:
+      - dist/
+    expire_in: 1 hour
+
+  tags:
+    - docker
+
+# 2. DEPLOY TO AZURE VM & PUSH TO DOCKER HUB
+deploy_to_vm:
+  stage: deploy
+  image: alpine:latest
+  before_script:
+    - apk add --no-cache openssh-client
+    - mkdir -p ~/.ssh
+    - echo "$AZURE_SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
+    - chmod 600 ~/.ssh/id_ed25519
+    - ssh-keyscan -H 20.245.160.152 >> ~/.ssh/known_hosts
+  script:
+    # Copy the built React app to VM
+    - scp -r dist azureuser@20.245.160.152:/home/azureuser/app
+    # SSH into VM, create Dockerfile, build image, push to Docker Hub, and run container
+    - |
+      ssh azureuser@20.245.160.152 '
+        cd /home/azureuser/app
+        # Create Dockerfile
+        cat > Dockerfile << "DOCKER"
+      FROM nginx:alpine
+      COPY dist /usr/share/nginx/html
+      EXPOSE 80
+      CMD ["nginx", "-g", "daemon off;"]
+      DOCKER
+        # Build Docker image
+        docker build -t '"$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG"' -t '"$DOCKER_IMAGE_NAME:latest"' .
+        # Login to Docker Hub and push
+        echo "'"$DOCKERHUB_PASSWORD"'" | docker login -u "'"$DOCKERHUB_USERNAME"'" --password-stdin
+        docker push '"$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG"'
+        docker push '"$DOCKER_IMAGE_NAME:latest"'
+        # Stop old container if exists and run new one
+        docker stop ecommerce-app || true
+        docker rm ecommerce-app || true
+        docker run -d --name ecommerce-app -p 80:80 '"$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG"'
+      '
+  tags:
+    - docker
+  only:
+    - main
